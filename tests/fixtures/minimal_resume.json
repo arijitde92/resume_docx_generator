@@ -1,0 +1,33 @@
+{
+  "metadata": {
+    "request_id": "minimal-001"
+  },
+  "resume": {
+    "personal_information": {
+      "name": "Jane Doe",
+      "email": "jane.doe@example.com"
+    },
+    "summary": "Software engineer focused on backend systems.",
+    "experience": [
+      {
+        "job_title": "Software Engineer",
+        "company": "Acme Corp",
+        "start_date": "JAN 2022",
+        "bullets": ["Built internal tooling in Python."]
+      }
+    ],
+    "education": [
+      {
+        "degree": "B.Sc. Computer Science",
+        "institution": "State University",
+        "end_date": "2021"
+      }
+    ],
+    "skills": [
+      {
+        "category": "Languages",
+        "skills": ["Python", "Go"]
+      }
+    ]
+  }
+}

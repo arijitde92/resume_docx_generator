@@ -1,0 +1,21 @@
+{
+  "metadata": {
+    "request_id": "pubs-only-001",
+    "section_order": ["publications"]
+  },
+  "resume": {
+    "personal_information": {
+      "name": "Dr. Ada Lovelace",
+      "email": "ada@example.org"
+    },
+    "publications": [
+      {
+        "citation": "**A. Lovelace**, Notes on the Analytical Engine, Scientific Memoirs, 1843."
+      },
+      {
+        "citation": "**A. Lovelace**, On Bernoulli Numbers and Mechanical Computation, 1842.",
+        "url": "https://example.org/bernoulli"
+      }
+    ]
+  }
+}

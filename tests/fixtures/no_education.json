@@ -1,0 +1,50 @@
+{
+  "metadata": {
+    "request_id": "no-edu-001"
+  },
+  "resume": {
+    "personal_information": {
+      "name": "Sam Field",
+      "phone": "+15551234567",
+      "website": "https://samfield.dev"
+    },
+    "summary": "Self-taught engineer with a decade of shipped products.",
+    "experience": [
+      {
+        "job_title": "Staff Engineer",
+        "company": "Startup Inc",
+        "location": "Austin, TX",
+        "work_mode": "Hybrid",
+        "start_date": "MAR 2019",
+        "end_date": "PRESENT",
+        "bullets": [
+          "Scaled the platform from 1k to 1M users.",
+          "Led a team of six engineers."
+        ]
+      }
+    ],
+    "skills": [
+      {
+        "category": "Cloud",
+        "skills": ["AWS", "Terraform", "Kubernetes"]
+      }
+    ],
+    "awards": [
+      {
+        "title": "Engineer of the Year",
+        "issuer": "Startup Inc",
+        "year": "2023"
+      }
+    ],
+    "languages": [
+      {"name": "English", "proficiency": "Native"},
+      {"name": "Spanish", "proficiency": "Professional"}
+    ],
+    "custom_sections": [
+      {
+        "title": "Volunteering",
+        "bullets": ["Mentor at local coding bootcamp since 2020."]
+      }
+    ]
+  }
+}
