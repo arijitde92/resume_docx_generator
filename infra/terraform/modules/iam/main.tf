@@ -77,7 +77,10 @@ resource "aws_iam_role" "task" {
 resource "aws_iam_openid_connect_provider" "github" {
   url             = "https://token.actions.githubusercontent.com"
   client_id_list  = ["sts.amazonaws.com"]
-  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+  thumbprint_list = [
+    "6938fd4d98bab03faadb97b34396831e3780aea1",
+    "1c3d421506b37922631122293a326354142f9e4e"
+  ]
 }
 
 data "aws_iam_policy_document" "github_assume" {
