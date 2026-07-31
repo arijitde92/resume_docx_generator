@@ -120,8 +120,8 @@ Go to **AWS Console → IAM → Policies → Create Policy**, paste the JSON bel
         "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
         "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
         "iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider",
-        "iam:GetOpenIDConnectProvider", "iam:TagRole",
-        "iam:TagOpenIDConnectProvider", "iam:ListInstanceProfilesForRole"
+        "iam:GetOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint",
+        "iam:TagRole", "iam:TagOpenIDConnectProvider", "iam:ListInstanceProfilesForRole"
       ],
       "Resource": "*"
     },
@@ -352,3 +352,14 @@ backend "s3" {
 **Cause**: Terraform reads the resource policy of the Secrets Manager secret it created in order to track state. `GetResourcePolicy` was missing from the user's permissions.
 
 **Fix**: The `SecretsManager` statement in `TerraformDeployPolicy` (Step 3) includes `secretsmanager:GetResourcePolicy`. Ensure you are using the latest version of the policy.
+
+---
+
+### `Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity`
+
+**Cause**: GitHub Actions failed to exchange its OIDC token for AWS temporary credentials.
+
+**Fix Checklist**:
+1. **Secret Value**: Verify `AWS_DEPLOY_ROLE_ARN` in **Settings > Secrets and variables > Actions > Secrets** matches the exact IAM role ARN (`arn:aws:iam::<ACCOUNT_ID>:role/resume-service-production-github-deploy`).
+2. **Environment Scope**: Ensure `AWS_DEPLOY_ROLE_ARN` is added as a **Repository Secret** (accessible by all jobs) OR under the `production` **Environment Secret**. Both jobs in `deploy.yml` (`push-to-ecr` and `deploy-ecs`) use `environment: production`.
+3. **Environment Exists**: Go to GitHub **Settings > Environments** and ensure an environment named `production` exists. If referenced in a workflow but missing in repo settings, GitHub blocks OIDC token generation.
