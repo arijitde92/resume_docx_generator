@@ -36,6 +36,7 @@ variable "github_repository" {
 variable "certificate_arn" {
   description = "ACM certificate ARN (required in production)"
   type        = string
+  default     = ""
 }
 
 variable "image_tag" {
@@ -82,8 +83,9 @@ module "observability" {
 }
 
 resource "aws_secretsmanager_secret" "app" {
-  name        = "${local.name}/app"
-  description = "Application secrets for the resume generation service"
+  name_prefix             = "${local.name}/app-"
+  description             = "Application secrets for the resume generation service"
+  recovery_window_in_days = 0
 }
 
 module "iam" {

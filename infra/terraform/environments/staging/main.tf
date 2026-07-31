@@ -77,8 +77,9 @@ module "observability" {
 # Forward provision: the service needs no secrets today, but the wiring
 # (Secrets Manager -> task definition) is in place for when it does.
 resource "aws_secretsmanager_secret" "app" {
-  name        = "${local.name}/app"
-  description = "Application secrets for the resume generation service"
+  name                    = "${local.name}/app"
+  description             = "Application secrets for the resume generation service"
+  recovery_window_in_days = 0
 }
 
 module "iam" {

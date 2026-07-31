@@ -2,9 +2,9 @@
 #   terraform init
 terraform {
   backend "s3" {
-    bucket       = "CHANGE-ME-terraform-state"
+    bucket       = "resume-docx-gen-bucket"
     key          = "resume-service/production/terraform.tfstate"
-    region       = "us-east-1"
+    region       = "us-east-2"
     encrypt      = true
     use_lockfile = true
   }
