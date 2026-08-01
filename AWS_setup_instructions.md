@@ -334,7 +334,12 @@ aws iam list-open-id-connect-providers | grep token.actions.githubusercontent.co
 aws iam create-open-id-connect-provider \
   --url https://token.actions.githubusercontent.com \
   --client-id-list sts.amazonaws.com \
-  --thumbprint-list 1c58a3a8518e8759bf075b76b750d4f2df264fcd 74f3a68f16524f15424927704c9506f55a9316bd
+  --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1 1c58a3a8518e8759bf075b76b750d4f2df264fcd 74f3a68f16524f15424927704c9506f55a9316bd
+
+# If ALREADY exists, update its thumbprint list to ensure all GitHub OIDC thumbprints are present:
+aws iam update-open-id-connect-provider-thumbprint \
+  --open-id-connect-provider-arn "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com" \
+  --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1 1c58a3a8518e8759bf075b76b750d4f2df264fcd 74f3a68f16524f15424927704c9506f55a9316bd
 ```
 
 **Create the deploy role:**
