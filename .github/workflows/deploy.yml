@@ -1,15 +1,22 @@
-# Deploys to AWS on pushes to main (after CI) using GitHub OIDC — no
-# long-lived AWS keys. Required repository configuration:
+# Deploys to AWS ECS Fargate on pushes to main (after CI succeeds)
+# using GitHub OIDC — no long-lived AWS keys.
+#
+# Required repository configuration (Settings > Secrets and variables > Actions):
 #
 # Secrets:
 #   AWS_DEPLOY_ROLE_ARN   IAM role assumable via GitHub OIDC federation
+#                         (created manually — see AWS_setup_instructions.md Step 5c)
 # Variables:
 #   AWS_REGION            e.g. us-east-1
 #   ECR_REPOSITORY        e.g. resume-generation-service
-#   ECS_CLUSTER           e.g. resume-service-staging
+#   ECS_CLUSTER           e.g. resume-service
 #   ECS_SERVICE           e.g. resume-service
 #   ECS_TASK_FAMILY       e.g. resume-service
 #   CONTAINER_NAME        e.g. resume-service
+#
+# Environment:
+#   A GitHub environment named "production" must exist under
+#   Settings > Environments. Optionally add required reviewers.
 
 name: Deploy
 

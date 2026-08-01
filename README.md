@@ -99,7 +99,7 @@ resume_docx_generator/
 │   ├── services/               # ResumeGenerationService orchestrator
 │   └── validators/             # Post-render DocxValidator
 ├── tests/                      # unit / integration / api suites + fixtures
-├── infra/terraform/            # modules + staging/production environments
+├── infra/                      # AWS setup instructions and references
 ├── .github/workflows/          # ci.yml, deploy.yml
 ├── Dockerfile · docker-compose.yml · Makefile
 └── sample_resume/              # Visual reference for the "modern" template
@@ -373,30 +373,24 @@ Each AWS resource, and why it exists:
 | **IAM** | Task-execution role (pull/logs/secrets), minimal task role, GitHub-OIDC deploy role |
 | **Secrets Manager** | Forward-provisioned secret wired into the task definition for future needs |
 
-### Deploying with Terraform
+### Manual AWS Setup
 
-```bash
-cd infra/terraform/environments/staging
-# 1. Point backend.tf at your state bucket
-# 2. terraform init
-terraform apply -var github_repository="your-org/your-repo"
+Infrastructure is provisioned manually using the AWS CLI. See
+[AWS_setup_instructions.md](AWS_setup_instructions.md) for the full step-by-step guide covering
+ECR, VPC, ALB, ECS Fargate, IAM roles (including GitHub OIDC), and CloudWatch.
 
-# Outputs: alb_dns_name, ecr_repository_url, deploy_role_arn
-```
-
-Then configure GitHub:
+After provisioning, configure GitHub (**Settings → Secrets and variables → Actions**):
 
 | Kind | Name | Value |
 |---|---|---|
-| Secret | `AWS_DEPLOY_ROLE_ARN` | `deploy_role_arn` output |
+| Secret | `AWS_DEPLOY_ROLE_ARN` | IAM role ARN from Step 5c |
 | Variable | `AWS_REGION` | e.g. `us-east-1` |
 | Variable | `ECR_REPOSITORY` | `resume-generation-service` |
-| Variable | `ECS_CLUSTER` / `ECS_SERVICE` / `ECS_TASK_FAMILY` | e.g. `resume-service-staging` |
-| Variable | `CONTAINER_NAME` | e.g. `resume-service-staging` |
+| Variable | `ECS_CLUSTER` / `ECS_SERVICE` / `ECS_TASK_FAMILY` | e.g. `resume-service` |
+| Variable | `CONTAINER_NAME` | e.g. `resume-service` |
 
-First deploy: push any image to ECR manually (or run the Deploy workflow once) so the ECS
-service has something to start. Production additionally requires `certificate_arn` (ACM) and
-uses per-AZ NAT + 2+ tasks. The `production` GitHub environment can require manual approval.
+First deploy: push a bootstrap image to ECR (Step 9 in the setup guide) so the ECS service
+has something to start. The `production` GitHub environment can require manual approval.
 
 **Rollback:** re-run the Deploy job from a previous commit, or
 `aws ecs update-service --task-definition <family>:<previous-revision>`.
@@ -410,7 +404,6 @@ uses per-AZ NAT + 2+ tasks. The `production` GitHub environment can require manu
 ```
 lint (ruff + black) ─┐
 typecheck (mypy)     ─┼→ test (pytest, ≥85% cov) → docker build → Trivy scan (fail on HIGH/CRITICAL)
-terraform fmt+validate┘
 ```
 
 **Deploy** ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)) after CI succeeds on
@@ -440,7 +433,7 @@ anywhere; required secrets/variables are documented at the top of the workflow f
 | Fonts look wrong in the DOCX | Garamond/Georgia/Calibri not installed on the viewing machine | Install the fonts, or pass `metadata.font_family` to substitute the body font |
 | `docker: command not found` (WSL) | Docker Desktop WSL integration disabled | Docker Desktop → Settings → Resources → WSL integration |
 | 413 for a reasonable resume | Very large embedded strings | Raise `MAX_REQUEST_SIZE_MB` |
-| Terraform apply fails on OIDC provider | Provider already exists in the account | Import it: `terraform import module.iam.aws_iam_openid_connect_provider.github <arn>` |
+| OIDC provider already exists | `EntityAlreadyExists` when creating OIDC provider | Skip the `create-open-id-connect-provider` step — only one is needed per account |
 
 ## Future improvements
 

@@ -1,365 +1,683 @@
-# AWS Setup & Deployment Instructions
+# AWS Manual Setup & Deployment Instructions
 
-This guide provides step-by-step instructions for setting up AWS infrastructure and deploying the **Resume Generation Service** using Terraform and GitHub Actions.
+This guide provides step-by-step instructions for **manually** setting up AWS infrastructure (without Terraform) and deploying the **Resume Generation Service** using GitHub Actions CI/CD.
+
+> [!NOTE]
+> This guide uses the **AWS CLI** for most steps. You can also perform these steps via the AWS Console. Ensure `aws configure` is set up with appropriate credentials before proceeding.
 
 ---
 
 ## Architecture Overview
 
-The application deploys to the following AWS stack:
+```
+Client → ALB (public subnets) → ECS Fargate Tasks (private subnets) → CloudWatch Logs
+                                         ↑
+GitHub Actions → OIDC → ECR (push image) → ECS (update service)
+```
 
-* **VPC**: Isolated network with public subnets (for the Application Load Balancer) and private subnets (for ECS tasks).
-* **Application Load Balancer (ALB)**: Terminates SSL/TLS and routes requests to the ECS service using path-based health probes (`/health/ready`).
-* **Amazon ECS (Fargate)**: CPU-bound containers running in private subnets with auto-scaling configured on average CPU utilization.
-* **Amazon ECR**: Container registry to hold Docker images.
-* **AWS Secrets Manager**: Provisioned for secure injection of application secrets (e.g., in future database integrations).
-* **GitHub OIDC Federation**: IAM Identity Provider enabling GitHub Actions to authenticate securely using short-lived tokens without storing static AWS access keys.
+| Resource | Purpose |
+|---|---|
+| **VPC** (2 AZ, public + private subnets) | Network isolation; ALB public, tasks private |
+| **ALB** | Health checks (`/health/ready`), optional TLS termination |
+| **ECS Fargate** | Runs containers; 1 uvicorn worker per task, scale = more tasks |
+| **Application Auto Scaling** | Target-tracking on CPU 60% |
+| **ECR** | Docker image registry |
+| **CloudWatch** | Log group for container stdout |
+| **IAM** | Task-execution role, task role, GitHub-OIDC deploy role |
 
 ---
 
-## Setup Steps
+## Prerequisites
 
-### Step 1: Initialize Terraform Remote State (S3 Bucket)
+- **AWS CLI v2** installed and configured (`aws configure`)
+- **Docker** installed locally
+- A **GitHub repository** (e.g., `arijitde92/resume_docx_generator`)
 
-Before deploying with Terraform, you must set up an S3 bucket to securely host the remote state file.
+Set these shell variables — they are referenced throughout the guide:
 
-1. **Create the S3 Bucket**:
-   * Create an S3 bucket in your target AWS region (e.g., `us-east-1`).
-   * Enable **Bucket Versioning** and **Server-Side Encryption** (select **SSE-S3**, which uses Amazon S3 managed AES-256 keys) on the bucket.
+```bash
+export AWS_REGION="us-east-1"
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export APP_NAME="resume-service"
+export ECR_REPO_NAME="resume-generation-service"
+export GITHUB_ORG_REPO="arijitde92/resume_docx_generator"  # change to your repo
+```
 
-   > [!CAUTION]
-   > Do **not** select SSE-KMS encryption unless you also grant your IAM user KMS key permissions. Use SSE-S3 to avoid access denied errors on state file read/write.
+---
 
-2. **Configure Backend Settings**:
-   * Open `infra/terraform/environments/staging/backend.tf` (and/or `production/backend.tf`).
-   * Replace `"CHANGE-ME-terraform-state"` on line 5 with the name of the S3 bucket you created:
+## Step 1: Create an ECR Repository
 
-     ```hcl
-     terraform {
-       backend "s3" {
-         bucket       = "your-custom-s3-state-bucket-name"
-         key          = "resume-service/staging/terraform.tfstate"
-         region       = "us-east-1"
-         encrypt      = true
-         use_lockfile = true
-       }
-     }
-     ```
+```bash
+aws ecr create-repository \
+  --repository-name "$ECR_REPO_NAME" \
+  --region "$AWS_REGION" \
+  --image-scanning-configuration scanOnPush=true \
+  --image-tag-mutability MUTABLE
+```
 
-   > [!IMPORTANT]
-   > The `region` in `backend.tf` **must exactly match the AWS region where you created the S3 bucket**. If your bucket is in `us-east-2`, set `region = "us-east-2"` here. A mismatch will cause a `301 redirect` error on `terraform init`.
+Note the `repositoryUri` from the output — you'll need it later.
 
-### Step 2: Custom Domain & ACM Certificate (Optional)
+```bash
+export ECR_REPO_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO_NAME}"
+```
 
-You do **not** need a custom domain to host this application on AWS. 
-* **If you do not have a domain**:
-  * You can skip this step. Both the staging and production environments can run in **HTTP-only mode** (serving traffic on port 80).
-  * You can access the application directly via the auto-generated **Application Load Balancer (ALB) DNS Name** (e.g., `http://resume-service-staging-123456789.us-east-1.elb.amazonaws.com`) which is output by Terraform in Step 4.
-* **If you have a custom domain and want HTTPS**:
-  1. Navigate to the **AWS Certificate Manager (ACM)** console.
-  2. Request a public certificate for your application domain (e.g., `api.yourdomain.com`).
-  3. Complete the DNS validation steps.
-  4. Note down the **ACM Certificate ARN** once the certificate status shows *Issued*.
+### Add a lifecycle policy (keep last 20 images)
 
-### Step 3: Attach IAM Permissions to Your AWS User
+```bash
+aws ecr put-lifecycle-policy \
+  --repository-name "$ECR_REPO_NAME" \
+  --region "$AWS_REGION" \
+  --lifecycle-policy-text '{
+    "rules": [
+      {
+        "rulePriority": 1,
+        "description": "Keep last 20 images",
+        "selection": {
+          "tagStatus": "any",
+          "countType": "imageCountMoreThan",
+          "countNumber": 20
+        },
+        "action": { "type": "expire" }
+      }
+    ]
+  }'
+```
 
-Your IAM user needs permissions to provision all the resources Terraform creates (VPC, ECS, ECR, ALB, IAM roles, CloudWatch, Secrets Manager).
+---
 
-Go to **AWS Console → IAM → Policies → Create Policy**, paste the JSON below, and name it `TerraformDeployPolicy`. Then go to **IAM → Users → your-user → Add permissions → Attach policies directly** and attach it.
+## Step 2: Create the VPC and Networking
 
-> [!IMPORTANT]
-> Replace `<YOUR_ACCOUNT_ID>` in the policy with your 12-digit AWS account ID. You can find it by running `aws sts get-caller-identity`.
+### 2a. Create the VPC
 
-```json
+```bash
+VPC_ID=$(aws ec2 create-vpc \
+  --cidr-block 10.0.0.0/16 \
+  --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=${APP_NAME}-vpc}]" \
+  --query 'Vpc.VpcId' --output text)
+
+aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --enable-dns-support
+aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --enable-dns-hostnames
+echo "VPC_ID=$VPC_ID"
+```
+
+### 2b. Create subnets (2 AZs)
+
+```bash
+# Public subnets (for ALB)
+PUB_SUBNET_1=$(aws ec2 create-subnet \
+  --vpc-id "$VPC_ID" --cidr-block 10.0.1.0/24 \
+  --availability-zone "${AWS_REGION}a" \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${APP_NAME}-public-1}]" \
+  --query 'Subnet.SubnetId' --output text)
+
+PUB_SUBNET_2=$(aws ec2 create-subnet \
+  --vpc-id "$VPC_ID" --cidr-block 10.0.2.0/24 \
+  --availability-zone "${AWS_REGION}b" \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${APP_NAME}-public-2}]" \
+  --query 'Subnet.SubnetId' --output text)
+
+# Private subnets (for ECS tasks)
+PRIV_SUBNET_1=$(aws ec2 create-subnet \
+  --vpc-id "$VPC_ID" --cidr-block 10.0.3.0/24 \
+  --availability-zone "${AWS_REGION}a" \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${APP_NAME}-private-1}]" \
+  --query 'Subnet.SubnetId' --output text)
+
+PRIV_SUBNET_2=$(aws ec2 create-subnet \
+  --vpc-id "$VPC_ID" --cidr-block 10.0.4.0/24 \
+  --availability-zone "${AWS_REGION}b" \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${APP_NAME}-private-2}]" \
+  --query 'Subnet.SubnetId' --output text)
+
+echo "Public:  $PUB_SUBNET_1, $PUB_SUBNET_2"
+echo "Private: $PRIV_SUBNET_1, $PRIV_SUBNET_2"
+```
+
+### 2c. Create and attach an Internet Gateway
+
+```bash
+IGW_ID=$(aws ec2 create-internet-gateway \
+  --tag-specifications "ResourceType=internet-gateway,Tags=[{Key=Name,Value=${APP_NAME}-igw}]" \
+  --query 'InternetGateway.InternetGatewayId' --output text)
+
+aws ec2 attach-internet-gateway --internet-gateway-id "$IGW_ID" --vpc-id "$VPC_ID"
+```
+
+### 2d. Create route tables
+
+**Public route table** (routes to the Internet Gateway):
+
+```bash
+PUB_RT=$(aws ec2 create-route-table \
+  --vpc-id "$VPC_ID" \
+  --tag-specifications "ResourceType=route-table,Tags=[{Key=Name,Value=${APP_NAME}-public-rt}]" \
+  --query 'RouteTable.RouteTableId' --output text)
+
+aws ec2 create-route --route-table-id "$PUB_RT" \
+  --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW_ID"
+
+aws ec2 associate-route-table --route-table-id "$PUB_RT" --subnet-id "$PUB_SUBNET_1"
+aws ec2 associate-route-table --route-table-id "$PUB_RT" --subnet-id "$PUB_SUBNET_2"
+```
+
+**NAT Gateway** (so private-subnet ECS tasks can pull images from ECR):
+
+```bash
+EIP_ALLOC=$(aws ec2 allocate-address --domain vpc --query 'AllocationId' --output text)
+
+NAT_GW=$(aws ec2 create-nat-gateway \
+  --subnet-id "$PUB_SUBNET_1" \
+  --allocation-id "$EIP_ALLOC" \
+  --tag-specifications "ResourceType=natgateway,Tags=[{Key=Name,Value=${APP_NAME}-nat}]" \
+  --query 'NatGateway.NatGatewayId' --output text)
+
+echo "Waiting for NAT Gateway to become available..."
+aws ec2 wait nat-gateway-available --nat-gateway-ids "$NAT_GW"
+```
+
+**Private route table** (routes to the NAT Gateway):
+
+```bash
+PRIV_RT=$(aws ec2 create-route-table \
+  --vpc-id "$VPC_ID" \
+  --tag-specifications "ResourceType=route-table,Tags=[{Key=Name,Value=${APP_NAME}-private-rt}]" \
+  --query 'RouteTable.RouteTableId' --output text)
+
+aws ec2 create-route --route-table-id "$PRIV_RT" \
+  --destination-cidr-block 0.0.0.0/0 --nat-gateway-id "$NAT_GW"
+
+aws ec2 associate-route-table --route-table-id "$PRIV_RT" --subnet-id "$PRIV_SUBNET_1"
+aws ec2 associate-route-table --route-table-id "$PRIV_RT" --subnet-id "$PRIV_SUBNET_2"
+```
+
+> [!TIP]
+> To save costs, you can use a single NAT Gateway. For production high-availability, create one per AZ.
+
+---
+
+## Step 3: Create Security Groups
+
+### ALB Security Group
+
+```bash
+ALB_SG=$(aws ec2 create-security-group \
+  --group-name "${APP_NAME}-alb-sg" \
+  --description "ALB security group" \
+  --vpc-id "$VPC_ID" \
+  --query 'GroupId' --output text)
+
+# Allow inbound HTTP (80) from anywhere
+aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" \
+  --protocol tcp --port 80 --cidr 0.0.0.0/0
+
+# Allow inbound HTTPS (443) from anywhere (if using TLS)
+aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" \
+  --protocol tcp --port 443 --cidr 0.0.0.0/0
+```
+
+### ECS Tasks Security Group
+
+```bash
+ECS_SG=$(aws ec2 create-security-group \
+  --group-name "${APP_NAME}-ecs-sg" \
+  --description "ECS tasks security group" \
+  --vpc-id "$VPC_ID" \
+  --query 'GroupId' --output text)
+
+# Allow inbound on port 8000 ONLY from the ALB security group
+aws ec2 authorize-security-group-ingress --group-id "$ECS_SG" \
+  --protocol tcp --port 8000 --source-group "$ALB_SG"
+```
+
+---
+
+## Step 4: Create the Application Load Balancer
+
+```bash
+ALB_ARN=$(aws elbv2 create-load-balancer \
+  --name "${APP_NAME}-alb" \
+  --subnets "$PUB_SUBNET_1" "$PUB_SUBNET_2" \
+  --security-groups "$ALB_SG" \
+  --scheme internet-facing \
+  --type application \
+  --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+
+ALB_DNS=$(aws elbv2 describe-load-balancers \
+  --load-balancer-arns "$ALB_ARN" \
+  --query 'LoadBalancers[0].DNSName' --output text)
+
+echo "ALB DNS: $ALB_DNS"
+```
+
+### Create Target Group
+
+```bash
+TG_ARN=$(aws elbv2 create-target-group \
+  --name "${APP_NAME}-tg" \
+  --protocol HTTP \
+  --port 8000 \
+  --vpc-id "$VPC_ID" \
+  --target-type ip \
+  --health-check-path "/health/ready" \
+  --health-check-interval-seconds 30 \
+  --health-check-timeout-seconds 5 \
+  --healthy-threshold-count 2 \
+  --unhealthy-threshold-count 3 \
+  --query 'TargetGroups[0].TargetGroupArn' --output text)
+```
+
+### Create Listener (HTTP on port 80)
+
+```bash
+aws elbv2 create-listener \
+  --load-balancer-arn "$ALB_ARN" \
+  --protocol HTTP \
+  --port 80 \
+  --default-actions Type=forward,TargetGroupArn="$TG_ARN"
+```
+
+> [!NOTE]
+> For HTTPS, request an ACM certificate first, then create a listener on port 443 with `--certificates CertificateArn=<your-cert-arn>` and optionally redirect port 80 to 443.
+
+---
+
+## Step 5: Create IAM Roles
+
+### 5a. ECS Task Execution Role
+
+This role allows ECS to pull images from ECR and write logs to CloudWatch.
+
+```bash
+# Create the trust policy
+cat > /tmp/ecs-trust-policy.json << 'EOF'
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "EC2",
+      "Effect": "Allow",
+      "Principal": { "Service": "ecs-tasks.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+aws iam create-role \
+  --role-name "${APP_NAME}-ecs-execution-role" \
+  --assume-role-policy-document file:///tmp/ecs-trust-policy.json
+
+aws iam attach-role-policy \
+  --role-name "${APP_NAME}-ecs-execution-role" \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+```
+
+### 5b. ECS Task Role (minimal — for the application itself)
+
+```bash
+aws iam create-role \
+  --role-name "${APP_NAME}-ecs-task-role" \
+  --assume-role-policy-document file:///tmp/ecs-trust-policy.json
+```
+
+> [!TIP]
+> Attach additional policies to the task role later if the application needs access to S3, Secrets Manager, etc.
+
+### 5c. GitHub Actions OIDC Deploy Role
+
+**Create the OIDC Identity Provider** (only once per AWS account):
+
+```bash
+# Check if the provider already exists
+aws iam list-open-id-connect-providers | grep token.actions.githubusercontent.com
+
+# If NOT found, create it:
+aws iam create-open-id-connect-provider \
+  --url https://token.actions.githubusercontent.com \
+  --client-id-list sts.amazonaws.com \
+  --thumbprint-list 1c58a3a8518e8759bf075b76b750d4f2df264fcd 74f3a68f16524f15424927704c9506f55a9316bd
+```
+
+**Create the deploy role:**
+
+```bash
+cat > /tmp/github-oidc-trust.json << EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:${GITHUB_ORG_REPO}:*"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+aws iam create-role \
+  --role-name "${APP_NAME}-github-deploy" \
+  --assume-role-policy-document file:///tmp/github-oidc-trust.json
+```
+
+**Attach permissions for ECR push + ECS deploy:**
+
+```bash
+cat > /tmp/deploy-policy.json << EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ECRAuth",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ECRPush",
       "Effect": "Allow",
       "Action": [
-        "ec2:Describe*",
-        "ec2:Create*",
-        "ec2:Delete*",
-        "ec2:Attach*",
-        "ec2:Detach*",
-        "ec2:Associate*",
-        "ec2:Disassociate*",
-        "ec2:Allocate*",
-        "ec2:Release*",
-        "ec2:Authorize*",
-        "ec2:Revoke*",
-        "ec2:Modify*"
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchGetImage",
+        "ecr:PutImage",
+        "ecr:InitiateLayerUpload",
+        "ecr:UploadLayerPart",
+        "ecr:CompleteLayerUpload"
       ],
-      "Resource": "*"
+      "Resource": "arn:aws:ecr:${AWS_REGION}:${AWS_ACCOUNT_ID}:repository/${ECR_REPO_NAME}"
     },
     {
       "Sid": "ECS",
       "Effect": "Allow",
-      "Action": ["ecs:*"],
-      "Resource": "*"
-    },
-    {
-      "Sid": "ECR",
-      "Effect": "Allow",
-      "Action": ["ecr:*"],
-      "Resource": "*"
-    },
-    {
-      "Sid": "ELB",
-      "Effect": "Allow",
-      "Action": ["elasticloadbalancing:*"],
-      "Resource": "*"
-    },
-    {
-      "Sid": "IAMReadAndManage",
-      "Effect": "Allow",
       "Action": [
-        "iam:CreateRole", "iam:DeleteRole", "iam:GetRole",
-        "iam:AttachRolePolicy", "iam:DetachRolePolicy",
-        "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
-        "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
-        "iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider",
-        "iam:GetOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint",
-        "iam:TagRole", "iam:TagOpenIDConnectProvider", "iam:ListInstanceProfilesForRole"
+        "ecs:DescribeServices",
+        "ecs:UpdateService",
+        "ecs:DescribeTaskDefinition",
+        "ecs:RegisterTaskDefinition",
+        "ecs:ListTasks",
+        "ecs:DescribeTasks"
       ],
       "Resource": "*"
     },
     {
-      "Sid": "IAMPassRoleToECSOnly",
+      "Sid": "PassRole",
       "Effect": "Allow",
       "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::<YOUR_ACCOUNT_ID>:role/resume-service-production-*",
-      "Condition": {
-        "StringEquals": {
-          "iam:PassedToService": "ecs-tasks.amazonaws.com"
-        }
-      }
-    },
-    {
-      "Sid": "IAMServiceLinkedRoles",
-      "Effect": "Allow",
-      "Action": "iam:CreateServiceLinkedRole",
-      "Resource": "arn:aws:iam::<YOUR_ACCOUNT_ID>:role/aws-service-role/*",
-      "Condition": {
-        "StringLike": {
-          "iam:AWSServiceName": [
-            "elasticloadbalancing.amazonaws.com",
-            "ecs.amazonaws.com"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "CloudWatch",
-      "Effect": "Allow",
-      "Action": ["logs:*", "cloudwatch:*"],
-      "Resource": "*"
-    },
-    {
-      "Sid": "SecretsManager",
-      "Effect": "Allow",
-      "Action": [
-        "secretsmanager:CreateSecret",
-        "secretsmanager:DeleteSecret",
-        "secretsmanager:RestoreSecret",
-        "secretsmanager:DescribeSecret",
-        "secretsmanager:GetSecretValue",
-        "secretsmanager:GetResourcePolicy",
-        "secretsmanager:TagResource"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "AppAutoScaling",
-      "Effect": "Allow",
-      "Action": ["application-autoscaling:*"],
-      "Resource": "*"
+      "Resource": [
+        "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${APP_NAME}-ecs-execution-role",
+        "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${APP_NAME}-ecs-task-role"
+      ]
     }
   ]
 }
+EOF
+
+aws iam put-role-policy \
+  --role-name "${APP_NAME}-github-deploy" \
+  --policy-name "${APP_NAME}-deploy-permissions" \
+  --policy-document file:///tmp/deploy-policy.json
+
+DEPLOY_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/${APP_NAME}-github-deploy"
+echo "Deploy Role ARN: $DEPLOY_ROLE_ARN"
 ```
 
-### Step 4: Run Terraform to Provision Infrastructure
+---
 
-Run the Terraform script to provision all required network, ECS, IAM, and log group resources.
+## Step 6: Create CloudWatch Log Group
 
 ```bash
-# Navigate to the environment directory (staging or production)
-cd infra/terraform/environments/staging
+aws logs create-log-group \
+  --log-group-name "/ecs/${APP_NAME}" \
+  --region "$AWS_REGION"
 
-# Initialize Terraform (downloads providers and configs S3 backend)
-terraform init
-
-# Apply the configuration
-# Replace "your-org/your-repo" with your GitHub repo path (e.g., "arijitde92/resume_docx_generator")
-terraform apply -var github_repository="your-org/your-repo"
+aws logs put-retention-policy \
+  --log-group-name "/ecs/${APP_NAME}" \
+  --retention-in-days 30
 ```
 
-> [!NOTE]
-> If deploying to **Production** without a custom domain, you can run:
-> ```bash
-> cd infra/terraform/environments/production
-> terraform init
-> terraform apply -var github_repository="your-org/your-repo"
-> ```
-> However, if you *do* want to enable HTTPS using a custom domain, pass the `certificate_arn` parameter:
-> ```bash
-> terraform apply -var github_repository="your-org/your-repo" -var certificate_arn="arn:aws:acm:..."
-> ```
+---
 
-#### Record the Outputs
+## Step 7: Create the ECS Cluster
 
-On successful completion, Terraform outputs:
+```bash
+aws ecs create-cluster \
+  --cluster-name "$APP_NAME" \
+  --region "$AWS_REGION"
+```
 
-* `ecr_repository_url`: The endpoint of the Amazon ECR repository.
-* `deploy_role_arn`: The IAM role assumed by GitHub Actions to deploy.
-* `alb_dns_name`: The public DNS hostname of the Application Load Balancer.
+---
 
-### Step 5: Bootstrap the ECR Registry (First-Time Deploy Only)
+## Step 8: Register a Task Definition
 
-Because ECS Fargate task startup attempts to pull the image immediately and the ECR repository is initially empty, the ECS service will fail to stabilize. To fix this "cold start" issue, push an initial image:
+```bash
+cat > /tmp/task-definition.json << EOF
+{
+  "family": "${APP_NAME}",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${APP_NAME}-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${APP_NAME}-ecs-task-role",
+  "containerDefinitions": [
+    {
+      "name": "${APP_NAME}",
+      "image": "${ECR_REPO_URI}:latest",
+      "essential": true,
+      "portMappings": [
+        {
+          "containerPort": 8000,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "LOG_LEVEL", "value": "INFO" },
+        { "name": "AWS_REGION", "value": "${AWS_REGION}" },
+        { "name": "MAX_CONCURRENT_REQUESTS", "value": "4" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/${APP_NAME}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)\""],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      }
+    }
+  ]
+}
+EOF
 
-1. **Authenticate Docker** to the ECR registry:
+aws ecs register-task-definition \
+  --cli-input-json file:///tmp/task-definition.json
+```
 
-   ```bash
-   aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin <ecr_repository_url>
-   ```
+---
 
-   > [!IMPORTANT]
-   > The `--region` flag must match the region **in the ECR URL** (`dkr.ecr.<region>.amazonaws.com`), not your S3 bucket region. Your ECR registry lives in `us-east-1` (where Terraform deployed it). Using a different region returns a `400 Bad Request` error.
+## Step 9: Push a Bootstrap Image to ECR
 
-2. **Build and Tag** a bootstrap image locally:
+The ECS service needs an image to start. Build and push one before creating the service.
 
-   ```bash
-   # Make sure you are in the project root directory
-   docker build -t resume-generation-service:latest .
-   docker tag resume-generation-service:latest <ecr_repository_url>:latest
-   ```
+```bash
+# Authenticate Docker to ECR
+aws ecr get-login-password --region "$AWS_REGION" | \
+  docker login --username AWS --password-stdin "$ECR_REPO_URI"
 
-3. **Push** the bootstrap image:
+# Build and push (run from project root)
+docker build -t "${ECR_REPO_URI}:latest" .
+docker push "${ECR_REPO_URI}:latest"
+```
 
-   ```bash
-   docker push <ecr_repository_url>:latest
-   ```
+---
 
-### Step 6: Configure GitHub Secrets and Variables
+## Step 10: Create the ECS Service
 
-Ensure GitHub Actions has permission and details to perform builds and deployments. Go to your repository on GitHub and navigate to **Settings > Secrets and variables > Actions**.
+```bash
+aws ecs create-service \
+  --cluster "$APP_NAME" \
+  --service-name "$APP_NAME" \
+  --task-definition "$APP_NAME" \
+  --desired-count 2 \
+  --launch-type FARGATE \
+  --network-configuration "awsvpcConfiguration={subnets=[$PRIV_SUBNET_1,$PRIV_SUBNET_2],securityGroups=[$ECS_SG],assignPublicIp=DISABLED}" \
+  --load-balancers "targetGroupArn=$TG_ARN,containerName=$APP_NAME,containerPort=8000" \
+  --deployment-configuration "minimumHealthyPercent=50,maximumPercent=200" \
+  --health-check-grace-period-seconds 60
 
-#### 1. Repository Secrets
+echo "Waiting for service to stabilize..."
+aws ecs wait services-stable --cluster "$APP_NAME" --services "$APP_NAME"
+echo "Service is stable! Access at: http://$ALB_DNS"
+```
 
-| Secret Name | Value | Description |
-|---|---|---|
-| `AWS_DEPLOY_ROLE_ARN` | *`<deploy_role_arn>`* | The deployment IAM role ARN output by Terraform in Step 4. |
+---
 
-#### 2. Repository Variables
+## Step 11: Configure Auto Scaling (Optional)
 
-| Variable Name | Value (Staging) | Value (Production) |
-| --- | --- | --- |
-| `AWS_REGION` | `us-east-1` (or your chosen region) | `us-east-1` (or your chosen region) |
-| `ECR_REPOSITORY` | `resume-generation-service` | `resume-generation-service-production` |
-| `ECS_CLUSTER` | `resume-service-staging` | `resume-service-production` |
-| `ECS_SERVICE` | `resume-service-staging` | `resume-service-production` |
-| `ECS_TASK_FAMILY` | `resume-service-staging` | `resume-service-production` |
-| `CONTAINER_NAME` | `resume-service-staging` | `resume-service-production` |
+```bash
+# Register the ECS service as a scalable target
+aws application-autoscaling register-scalable-target \
+  --service-namespace ecs \
+  --scalable-dimension ecs:service:DesiredCount \
+  --resource-id "service/${APP_NAME}/${APP_NAME}" \
+  --min-capacity 2 \
+  --max-capacity 6
+
+# Create a target-tracking scaling policy on CPU utilization
+aws application-autoscaling put-scaling-policy \
+  --service-namespace ecs \
+  --scalable-dimension ecs:service:DesiredCount \
+  --resource-id "service/${APP_NAME}/${APP_NAME}" \
+  --policy-name "${APP_NAME}-cpu-scaling" \
+  --policy-type TargetTrackingScaling \
+  --target-tracking-scaling-policy-configuration '{
+    "TargetValue": 60.0,
+    "PredefinedMetricSpecification": {
+      "PredefinedMetricType": "ECSServiceAverageCPUUtilization"
+    },
+    "ScaleInCooldown": 300,
+    "ScaleOutCooldown": 60
+  }'
+```
+
+---
+
+## Step 12: Configure GitHub Secrets and Variables
+
+Go to your GitHub repository → **Settings → Secrets and variables → Actions**.
+
+### Secrets
+
+| Secret Name | Value |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::<ACCOUNT_ID>:role/resume-service-github-deploy` |
+
+### Variables
+
+| Variable Name | Value |
+|---|---|
+| `AWS_REGION` | `us-east-1` (or your chosen region) |
+| `ECR_REPOSITORY` | `resume-generation-service` |
+| `ECS_CLUSTER` | `resume-service` |
+| `ECS_SERVICE` | `resume-service` |
+| `ECS_TASK_FAMILY` | `resume-service` |
+| `CONTAINER_NAME` | `resume-service` |
+
+### GitHub Environment
+
+1. Go to **Settings → Environments → New environment**
+2. Create an environment named `production`
+3. Optionally add required reviewers for manual deployment approval
 
 ---
 
 ## CI/CD Pipeline Flow
 
-1. **Continuous Integration (`ci.yml`)**:
-   Runs on every pull request and push to `main`. It executes code formatting checks (`black` + `ruff`), static type checking (`mypy`), and test suites with coverage validation, followed by a vulnerability scan (`Trivy`).
-2. **Continuous Deployment (`deploy.yml`)**:
-   Triggered automatically once CI completes successfully on the `main` branch. It authenticates with AWS via GitHub OIDC, pushes the built image with the Git commit SHA to ECR, updates the ECS task definition, and triggers a rolling update of the ECS Fargate service.
+1. **CI** (`ci.yml`): Runs on every PR and push to `main` — lint, type check, tests, Docker build, and Trivy vulnerability scan.
+2. **Deploy** (`deploy.yml`): Triggered after CI succeeds on `main` — authenticates via OIDC, pushes image to ECR, updates the ECS task definition, and performs a rolling deployment.
 
 ---
 
 ## Troubleshooting
 
-### `InvalidClientTokenId: The security token included in the request is invalid`
+### `Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity`
 
-**Cause**: Terraform is picking up stale or invalid AWS credentials from environment variables, which take priority over `~/.aws/credentials`.
+**Fix checklist:**
+1. Verify `AWS_DEPLOY_ROLE_ARN` secret matches the exact role ARN.
+2. Ensure the OIDC provider exists in IAM (`aws iam list-open-id-connect-providers`).
+3. Check the trust policy's `sub` condition matches your repo (`repo:<org>/<repo>:*`).
+4. Ensure a GitHub environment named `production` exists in your repo settings.
 
-**Fix**:
-1. Verify your AWS CLI credentials are valid:
-   ```bash
-   aws sts get-caller-identity
-   ```
-2. If that works but Terraform still fails, stale environment variables are overriding the valid config. Clear them:
-   ```bash
-   unset AWS_ACCESS_KEY_ID
-   unset AWS_SECRET_ACCESS_KEY
-   unset AWS_SESSION_TOKEN
-   ```
-3. Re-run `terraform init`.
+### ECS tasks fail to start / stuck in PROVISIONING
 
----
+**Possible causes:**
+- ECR image not found → push a bootstrap image (Step 9).
+- Private subnet has no route to the internet → verify NAT Gateway and private route table.
+- Security group blocks traffic → ensure ECS SG allows inbound on 8000 from ALB SG.
 
-### `301 Redirect` on `terraform init` — Wrong S3 Region
+### ALB returns 502 Bad Gateway
 
-**Error**: `Unable to list objects in S3 bucket ... requested bucket from "us-east-1", actual location "us-east-2"`
+- Tasks are starting but health checks fail → check the health check path (`/health/ready`) and port (8000).
+- Container is crashing → check CloudWatch logs: `aws logs tail /ecs/resume-service --follow`.
 
-**Cause**: The `region` in `backend.tf` does not match the actual region where your S3 bucket was created.
+### `InvalidClientTokenId` on AWS CLI commands
 
-**Fix**: Update `region` in both `infra/terraform/environments/staging/backend.tf` and `production/backend.tf` to match the bucket's actual region:
-```hcl
-backend "s3" {
-  bucket  = "your-bucket-name"
-  region  = "us-east-2"   # ← must match actual bucket region
-  ...
-}
+```bash
+aws sts get-caller-identity   # verify credentials are valid
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN  # clear stale env vars
 ```
 
 ---
 
-### `403 Forbidden` on `HeadObject` — S3 Access Denied
+## Cleanup
 
-**Error**: `Unable to access object ... api error Forbidden`
+To tear down all resources (run in reverse order):
 
-**Cause**: Either the IAM user lacks S3 permissions, or the bucket uses **SSE-KMS** encryption and the user does not have KMS key permissions.
+```bash
+# Delete ECS service and cluster
+aws ecs update-service --cluster "$APP_NAME" --service "$APP_NAME" --desired-count 0
+aws ecs delete-service --cluster "$APP_NAME" --service "$APP_NAME" --force
+aws ecs delete-cluster --cluster "$APP_NAME"
 
-**Fix**:
-* Ensure your IAM user has `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` on the bucket.
-* If the bucket uses SSE-KMS, switch it to **SSE-S3**: go to the S3 console → **Bucket → Properties → Default encryption → Edit → SSE-S3**. SSE-S3 requires no additional KMS configuration.
+# Delete ALB, target group, listener
+LISTENER_ARN=$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" --query 'Listeners[0].ListenerArn' --output text)
+aws elbv2 delete-listener --listener-arn "$LISTENER_ARN"
+aws elbv2 delete-target-group --target-group-arn "$TG_ARN"
+aws elbv2 delete-load-balancer --load-balancer-arn "$ALB_ARN"
 
----
+# Delete NAT Gateway and release EIP
+aws ec2 delete-nat-gateway --nat-gateway-id "$NAT_GW"
+sleep 60  # wait for NAT to delete
+aws ec2 release-address --allocation-id "$EIP_ALLOC"
 
-### `ec2:DescribeAvailabilityZones` — Missing EC2 Permissions
+# Delete subnets, route tables, IGW, security groups, VPC
+# (delete associations first, then resources — see AWS docs)
 
-**Error**: `User ... is not authorized to perform: ec2:DescribeAvailabilityZones`
+# Delete ECR repository
+aws ecr delete-repository --repository-name "$ECR_REPO_NAME" --force
 
-**Cause**: The IAM user is missing EC2 permissions that Terraform needs to inspect and create VPC resources.
+# Delete IAM roles and policies
+aws iam delete-role-policy --role-name "${APP_NAME}-github-deploy" --policy-name "${APP_NAME}-deploy-permissions"
+aws iam delete-role --role-name "${APP_NAME}-github-deploy"
+aws iam detach-role-policy --role-name "${APP_NAME}-ecs-execution-role" --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+aws iam delete-role --role-name "${APP_NAME}-ecs-execution-role"
+aws iam delete-role --role-name "${APP_NAME}-ecs-task-role"
 
-**Fix**: Attach the `TerraformDeployPolicy` defined in Step 3. It covers all EC2 read and write actions required by the network, ALB, and ECS modules.
-
----
-
-### `iam:CreateServiceLinkedRole` — ALB and ECS First-Time Setup
-
-**Error**: `User ... is not authorized to perform: iam:CreateServiceLinkedRole on resource: .../AWSServiceRoleForElasticLoadBalancing`
-
-**Cause**: When the ALB or ECS service is created for the first time in an AWS account, AWS tries to create a service-linked IAM role. Your user must be permitted to do this.
-
-**Fix**: The `IAMServiceLinkedRoles` statement in `TerraformDeployPolicy` (Step 3) covers this. The ECS service failure that follows is a **cascade failure** from the ALB error — re-running `terraform apply` after fixing permissions resolves both.
-
----
-
-### `secretsmanager:GetResourcePolicy` — Secrets Manager Read Permission
-
-**Error**: `User ... is not authorized to perform: secretsmanager:GetResourcePolicy`
-
-**Cause**: Terraform reads the resource policy of the Secrets Manager secret it created in order to track state. `GetResourcePolicy` was missing from the user's permissions.
-
-**Fix**: The `SecretsManager` statement in `TerraformDeployPolicy` (Step 3) includes `secretsmanager:GetResourcePolicy`. Ensure you are using the latest version of the policy.
-
----
-
-### `Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity`
-
-**Cause**: GitHub Actions failed to exchange its OIDC token for AWS temporary credentials.
-
-**Fix Checklist**:
-1. **Secret Value**: Verify `AWS_DEPLOY_ROLE_ARN` in **Settings > Secrets and variables > Actions > Secrets** matches the exact IAM role ARN (`arn:aws:iam::<ACCOUNT_ID>:role/resume-service-production-github-deploy`).
-2. **Environment Scope**: Ensure `AWS_DEPLOY_ROLE_ARN` is added as a **Repository Secret** (accessible by all jobs) OR under the `production` **Environment Secret**. Both jobs in `deploy.yml` (`push-to-ecr` and `deploy-ecs`) use `environment: production`.
-3. **Environment Exists**: Go to GitHub **Settings > Environments** and ensure an environment named `production` exists. If referenced in a workflow but missing in repo settings, GitHub blocks OIDC token generation.
+# Delete CloudWatch log group
+aws logs delete-log-group --log-group-name "/ecs/${APP_NAME}"
+```

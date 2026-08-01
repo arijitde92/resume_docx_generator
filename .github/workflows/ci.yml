@@ -55,21 +55,6 @@ jobs:
           name: coverage-xml
           path: coverage.xml
 
-  terraform-validate:
-    name: Terraform fmt + validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-      - run: terraform fmt -check -recursive
-        working-directory: infra/terraform
-      - name: Validate all modules
-        working-directory: infra/terraform
-        run: |
-          for dir in modules/*/; do
-            (cd "$dir" && terraform init -backend=false -input=false >/dev/null && terraform validate)
-          done
-
   docker:
     name: Docker build + Trivy scan
     runs-on: ubuntu-latest
